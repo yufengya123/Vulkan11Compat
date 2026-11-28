@@ -14,3 +14,4 @@
 - 2026-11-28  v1.0.7  365968B  md5=8ce6ddbb37778d5ce368b8b426be54b7  用反射判定钩子是否注入, 但用了 startsWith("vk11compat$"), Mixin 实际改名为 handler$xxxx$vk11compat$..., 判定失败 => 全程保守模式; 不崩、渲染正确、比 1.0.3 每帧少约 2500 个临时对象
 - 2026-11-28  20:30  v1.0.8  366018B  md5=e134dab27b3df69d530f4cb66fda7e28  修复钩子判定(改用 contains): 懒开快模式真正生效; 世界渲染帧数回到 100+ fps、渲染正确。**已知问题: 打开背包/物品栏若干次后必崩(SIGSEGV @ libGLES_mali.so+0x6b4a28), 未修复, 详见 docs/KNOWN-ISSUES-1.0.8.md**
 - 2026-11-28  【收尾】v1.0.8 定为最终版。背包崩溃问题已迭代 1.0.9~1.0.18 共 10 版、全部失败, 结论: "每层都提前开"(1.0.3)不崩但慢(≈240次begin/帧、5ms), "只提前开清屏那一层"必定崩, 且与格式/command buffer/是否 ok=true 均无关; 需要 Vulkan validation layer 才能继续, 本机无 root 无法挂载。日常用 1.0.8(不开背包), 整理物品用 1.0.3。
+- 2026-11-28  发布 v1.0.3 稳定版(背包不崩、渲染正确、帧数低), 与 v1.0.8 性能版并存; 二进制 dist/Vulkan11Compat-1.0.3.jar, 说明 docs/RELEASE-NOTES-1.0.3.md; 1.0.3 源码未归档, 源码级稳定回退用 1.0.4(legacy/src-1.0.4.tar.gz)
