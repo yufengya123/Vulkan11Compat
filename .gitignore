@@ -1,0 +1,16 @@
+# 构建产物
+out/
+build/
+build-out/
+*.class
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 本地环境
+local.properties
+.env

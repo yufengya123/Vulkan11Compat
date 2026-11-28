@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "vk11compat",
+  "version": "1.0",
+  "name": "Vulkan11Compat",
+  "description": "把 26.3 的 OpenGL 后端在启动阶段劫持为系统 Vulkan，并让官方 Vulkan 后端接受 Vulkan 1.1 手机驱动（Mali-G57 / 天玑810 实测可玩）。\n\n【借鉴与致谢】\n· VulkanMod —— 工程形态与「GL 换 Vulkan」的整体思路\n· Vulky Enhanced —— 描述符池分块策略、帧耗时分段统计法\n· MobileGlues —— 仅用于环境判定（customGLVersion、multidraw 顺序）\n\n本模组未复制上述项目任何代码；三个模拟器（动态渲染 / render pass 帧缓冲 / push descriptor）、启动两阶段同步、零装箱描述符缓存均为自研。\n\n本模组使用 AI 辅助制作。",
+  "authors": [
+    "bilibili@宇风吖"
+  ],
+  "contributors": [
+    {
+      "name": "VulkanMod (思路来源)"
+    },
+    {
+      "name": "Vulky Enhanced (参照项目)"
+    },
+    {
+      "name": "MobileGlues (环境判定)"
+    }
+  ],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=26.3",
+    "java": ">=21"
+  },
+  "mixins": [
+    {
+      "config": "vk11compat.mixins.json",
+      "environment": "client"
+    }
+  ]
+}

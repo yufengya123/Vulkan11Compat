@@ -1,0 +1,36 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.vulkanmod.compat263.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "GlBackendProcMixin",
+    "GlBackendEnvMixin",
+    "Stage0WindowMixin",
+    "VkCreateInstanceMixin",
+    "ShaderDumpMixin",
+    "GraphicsApiHijackMixin",
+    "VulkanPhysicalDeviceMixin",
+    "VulkanInstanceMixin",
+    "VulkanBackendMixin",
+    "VulkanBackendInvoker",
+    "VulkanBackendAdaptMixin",
+    "VulkanQueryPoolMixin",
+    "VulkanCommandEncoderMixin",
+    "VulkanRenderPassMixin",
+    "VulkanSurfaceProbeMixin",
+    "VkLoadSkipMixin",
+ "VulkanGpuSurfaceMixin",
+ "VulkanQueueSubmissionMixin",
+ "VulkanRenderPipelineMixin",
+ "VulkanRenderPassFlushMixin",
+ "VulkanRenderPassPushDescriptorMixin",
+ "VulkanGpuTextureViewMixin",
+ "VulkanSurfaceDebugMixin",
+ "FrontendSurfaceTraceMixin",
+ "MinecraftRenderFrameTraceMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

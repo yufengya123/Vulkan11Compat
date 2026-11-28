@@ -1,0 +1,9 @@
+- 2026-11-28 05:08  v0.9.7  359183B  md5=d1ea2937ca52d7754f598051fe80d8f4  热路径零装箱: LongKeyMap/LongLongMap 替换 HashMap<Long,*>; signature 数组改增量哈希; 描述符池块大小按预算计算
+- 2026-11-28 05:16  v0.9.8  360991B  md5=ab1fe25dc786db489de5817cb5f7a070  新增 Stats 帧统计: 每300帧输出 push/begin/other 三段耗时与每帧调用数
+- 2026-11-28 05:27  v0.9.9  361153B  md5=998eb05b9f91fc3e52953c3c7b8968ca  深度附件优化: 命中 withoutDepthPipeline 时深度 loadOp/storeOp 改 DONT_CARE, 省掉每 pass 的深度 CLEAR 带宽
+- 2026-11-28 05:38  MaliTune v0.1.0  6052B  md5=93a1b9494a9cf3432486b2d14d8671e0  首版: 管线重复绑定去重 + scissor 重复设置去重 + 每帧 draw/状态调用统计
+- 2026-11-28 05:49  MaliTune v0.2.0  7355B  md5=6927215035d5afbb3f6c26d2519fc789  新增 indirect 绘制探测+拆批兜底(Mali 无 multiDrawIndirect); 统计 avgBatch/max 判定引擎是否在批量提交
+- 2026-11-28 14:45  【收尾】v0.9.9 定为最终版；结论：帧时间≈10.5ms+draw×105µs，翻译层仅占6%，上限在引擎逐draw提交+Mali驱动；详见 FINAL-状态说明.md
+- 2026-11-28 07:14  v0.9.10  361612B  md5=ea0325f3ef57fea635e1206b0c7e81b1  仅元数据改动: fabric.mod.json 简介加入借鉴与致谢(VulkanMod/Vulky Enhanced/Sodium/MobileGlues), 版本号同步; 代码未变
+- 2026-11-28 07:17  v0.9.11  361549B  md5=e966651296c4b7370bf638fcbe74c363  简介修正: 移除 Sodium 相关标注(未做 26.3 实测, 且 26.2+Sodium 实测低于本方案); 代码未变
+- 2026-11-28 07:21  v1.0  361575B  md5=4ab8f9c6f1b4772d50e9c154644189b8  正式版 1.0: 作者改为 bilibili@宇风吖, 简介标注 AI 辅助制作; 代码未变
