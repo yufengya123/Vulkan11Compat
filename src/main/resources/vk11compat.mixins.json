@@ -4,6 +4,7 @@
   "package": "net.vulkanmod.compat263.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
+    "VulkanCommandEncoderClearMixin",
     "GlBackendProcMixin",
     "GlBackendEnvMixin",
     "Stage0WindowMixin",
@@ -20,15 +21,15 @@
     "VulkanRenderPassMixin",
     "VulkanSurfaceProbeMixin",
     "VkLoadSkipMixin",
- "VulkanGpuSurfaceMixin",
- "VulkanQueueSubmissionMixin",
- "VulkanRenderPipelineMixin",
- "VulkanRenderPassFlushMixin",
- "VulkanRenderPassPushDescriptorMixin",
- "VulkanGpuTextureViewMixin",
- "VulkanSurfaceDebugMixin",
- "FrontendSurfaceTraceMixin",
- "MinecraftRenderFrameTraceMixin"
+    "VulkanGpuSurfaceMixin",
+    "VulkanQueueSubmissionMixin",
+    "VulkanRenderPipelineMixin",
+    "VulkanRenderPassFlushMixin",
+    "VulkanRenderPassPushDescriptorMixin",
+    "VulkanGpuTextureViewMixin",
+    "VulkanSurfaceDebugMixin",
+    "FrontendSurfaceTraceMixin",
+    "MinecraftRenderFrameTraceMixin"
   ],
   "injectors": {
     "defaultRequire": 1

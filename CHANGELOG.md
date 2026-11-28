@@ -7,3 +7,10 @@
 - 2026-11-28 07:14  v0.9.10  361612B  md5=ea0325f3ef57fea635e1206b0c7e81b1  仅元数据改动: fabric.mod.json 简介加入借鉴与致谢(VulkanMod/Vulky Enhanced/Sodium/MobileGlues), 版本号同步; 代码未变
 - 2026-11-28 07:17  v0.9.11  361549B  md5=e966651296c4b7370bf638fcbe74c363  简介修正: 移除 Sodium 相关标注(未做 26.3 实测, 且 26.2+Sodium 实测低于本方案); 代码未变
 - 2026-11-28 07:21  v1.0  361575B  md5=4ab8f9c6f1b4772d50e9c154644189b8  正式版 1.0: 作者改为 bilibili@宇风吖, 简介标注 AI 辅助制作; 代码未变
+- 2026-11-28  v1.0.3  364451B  md5=53476a1f2f4d3807fee11536330a77f6  稳定基线: 每层记录 render pass 时立刻提前开(不依赖状态记录), 清屏必定在 pass 内; 不崩、渲染正确, 但 begin≈5ms/帧、帧率波动大
+- 2026-11-28  v1.0.4  364223B  md5=cce9b842192adf894993dafe4954ab97  热路径零分配改造: variantRenderPass/framebuffer 的 StringBuilder/String/int[] 全部换成 64 位混合签名 + LongKeyMap/LongLongMap; 渲染行为不变, 抖动减小
+- 2026-11-28  v1.0.5  365192B  md5=2ea6db51be5b7ae8811c8fe3a8972efe  render pass 改回懒开(只在真要清屏时补开), 帧数大幅提升(菜单 93.6fps, worst 从 5368ms 降到百毫秒级); 但打开背包必崩
+- 2026-11-28  v1.0.6  (未归档)  修正快模式启用条件(改为等一次清屏证明钩子可用); 世界渲染从不触发清屏 => 条件永不满足, 全程停在保守模式, 帧数差
+- 2026-11-28  v1.0.7  365968B  md5=8ce6ddbb37778d5ce368b8b426be54b7  用反射判定钩子是否注入, 但用了 startsWith("vk11compat$"), Mixin 实际改名为 handler$xxxx$vk11compat$..., 判定失败 => 全程保守模式; 不崩、渲染正确、比 1.0.3 每帧少约 2500 个临时对象
+- 2026-11-28  20:30  v1.0.8  366018B  md5=e134dab27b3df69d530f4cb66fda7e28  修复钩子判定(改用 contains): 懒开快模式真正生效; 世界渲染帧数回到 100+ fps、渲染正确。**已知问题: 打开背包/物品栏若干次后必崩(SIGSEGV @ libGLES_mali.so+0x6b4a28), 未修复, 详见 docs/KNOWN-ISSUES-1.0.8.md**
+- 2026-11-28  【收尾】v1.0.8 定为最终版。背包崩溃问题已迭代 1.0.9~1.0.18 共 10 版、全部失败, 结论: "每层都提前开"(1.0.3)不崩但慢(≈240次begin/帧、5ms), "只提前开清屏那一层"必定崩, 且与格式/command buffer/是否 ok=true 均无关; 需要 Vulkan validation layer 才能继续, 本机无 root 无法挂载。日常用 1.0.8(不开背包), 整理物品用 1.0.3。

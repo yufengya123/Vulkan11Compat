@@ -29,10 +29,81 @@ import java.util.Map;
  */
 public final class BeginRenderingEmu {
 
-    private static final Map<Long, Long> PIPELINE_TO_RP = new HashMap<>();
-    private static final Map<Long, int[]> RP_FORMATS = new HashMap<>();
-    private static final Map<String, long[]> FRAMEBUFFERS = new HashMap<>();
-    private static final Map<String, Long> VARIANT_RPS = new HashMap<>();
+    // 全部换掉 HashMap<盒装键> 与 String 键：热路径每个 begin 都会查这四张表，
+    // 以前每次查都要造 Long 对象或拼一个 StringBuilder + String，238 次/帧的
+    // 短命垃圾是帧率波动（young GC）的主要来源之一。
+    private static final LongLongMap PIPELINE_TO_RP = new LongLongMap(65536);
+    private static final LongKeyMap<int[]> RP_FORMATS = new LongKeyMap<>();
+    private static final LongKeyMap<Fb> FRAMEBUFFERS = new LongKeyMap<>();
+    private static final int[] FALLBACK_FORMATS = new int[] { 37, 126 };
+    /** 最近一次登记的 renderPass，用作 PIPELINE_TO_RP 未命中时的兑底 */
+    private static long fallbackRp = 0L;
+
+    /**
+     * framebuffer 缓存条目。
+     *
+     * 必须记下创建时每个 view 的“存活戳”：GuiItemAtlas 之类的路径每帧都建临时
+     * VkImageView 用完即销，驱动会把句柄数值回收复用。若只看句柄拼接的 key，
+     * 就会命中一个指向已销毁 view 的 framebuffer，接着 vkCmdClearAttachments
+     * 直接把 Mali 驱动送进 SIGSEGV（2026-11-28 实测）。
+     */
+    private static final class Fb {
+        final long handle;
+        final long[] views;
+        final long[] stamps;
+
+        Fb(long handle, long[] views, long[] stamps) {
+            this.handle = handle;
+            this.views = views;
+            this.stamps = stamps;
+        }
+
+        boolean alive() {
+            if (handle == 0L) {
+                return false;
+            }
+            for (int i = 0; i < views.length; i++) {
+                if (ImageViewRegistry.stamp(views[i]) != stamps[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    private static final LongLongMap VARIANT_RPS = new LongLongMap(4096);
+    private static int reopenCount;
+    /** 清屏诊断日志条数上限，避免刷屏 */
+    private static int clearDiag;
+
+    /**
+     * 清屏钩子是否已生效（由 VulkanCommandEncoderClearMixin 的静态块置 true）。
+     *
+     * true  → render pass 回到懒开：只有真的要清屏时才提前开，峰值帧率回到 1.0.2 水平；
+     * false → 钩子没挂上（注入被静默跳过），退回 1.0.3 的「每层提前开」保守行为，
+     *         慢一点但不会因为清屏落在 pass 外而 SIGSEGV。
+     */
+    private static volatile boolean clearHook;
+    /**
+     * 第一次真正被清屏钩子调用过之后才置 true。
+     *
+     * 1.0.5 的教训：静态块只能证明 mixin 类被合并了，证明不了 @Inject 的处理器
+     * 真的插进去了（require = 0 会静默跳过），也证明不了补开 pass 真的成功。
+     * 结果快模式被打开、清屏却发生在 pass 外，于是又崩一次。
+     * 现在：钩子被调用（无论当时是否已开 pass）才算验证通过，才取消 record 处的保底。
+     */
+    private static volatile boolean fastMode;
+
+    /**
+     * 清屏钩子的真实状态：0 = 未检查，1 = 已注入可用，2 = 不可用。
+     *
+     * 1.0.6 的教训：用“等一次清屏来证明钩子可用”是死锁 —— 世界渲染里根本不会
+     * 调用 clearColorAndDepthTextures（只有开背包这类 GUI 图集才会），于是整个
+     * 正常游玩期间都停在保守模式，帧数自然不如 1.0.5。
+     * 现在改为反射自证：Mixin 会把 @Inject 的处理器方法连同原名字一起复制进目标类，
+     * 所以只要能在 VulkanCommandEncoder 上找到 vk11compat$ 开头的方法，就说明注入
+     * 真的生效了 —— 这个检查在第一次 record 时做一次，开销是一次方法表扫描。
+     */
+    private static volatile int hookState;
     private static final ThreadLocal<Pending> PENDING = new ThreadLocal<>();
 
     // 热路径缓存：绝大多数连续的 begin 参数完全一致，直接复用，避免每次拼字符串查表
@@ -48,7 +119,11 @@ public final class BeginRenderingEmu {
     private static int lastHeight = 0;
     private static long lastVariant = 0L;
     private static long lastFramebuffer = 0L;
+    private static Fb lastFbEntry = null;
+    private static Fb lastResolvedFb = null;
     private static int logCount = 0;
+    private static int fbRebuildCount = 0;
+    private static int eagerCount = 0;
 
     private BeginRenderingEmu() {
     }
@@ -71,6 +146,10 @@ public final class BeginRenderingEmu {
         int height;
         int layers = 1;
         boolean begun;
+        /** true 表示这个 pass 是提前开好的，遇到管线要校验兼容性 */
+        boolean eager;
+        /** 当前已开 pass 的变体句柄，用于判断管线到来时能否直接复用 */
+        long variant;
     }
 
     public static void recordPipelines(LongBuffer handles, long[] rps) {
@@ -83,10 +162,16 @@ public final class BeginRenderingEmu {
     }
 
     public static void recordRenderPassFormats(long renderPass, int[] formats) {
-        RP_FORMATS.put(renderPass, formats);
+        if (renderPass != 0L) {
+            RP_FORMATS.put(renderPass, formats);
+            fallbackRp = renderPass;
+        }
     }
     private static void unusedPlaceholder(long renderPass, int[] colors, int depth) {
-        RP_FORMATS.put(renderPass, colors);
+        if (renderPass != 0L) {
+            RP_FORMATS.put(renderPass, colors);
+            fallbackRp = renderPass;
+        }
     }
 
 
@@ -145,6 +230,11 @@ public final class BeginRenderingEmu {
                 p.layers = info.layerCount();
             }
             PENDING.set(p);
+            ensureHookChecked();
+            if (hookState != 1) {
+                // 钩子不可用时维持 1.0.3 的每层提前开（稳但慢）
+                tryEager(p);
+            }
         } catch (Throwable t) {
             CompatConfig.log("beginRendering 记录失败: " + t);
         }
@@ -180,28 +270,32 @@ public final class BeginRenderingEmu {
 
     private static void flushBeforeDraw(long pipelineA, long pipelineB) {
         Pending p = PENDING.get();
-        if (p == null || p.begun) {
+        if (p == null) {
+            return;
+        }
+        boolean rebegin = p.begun;
+        if (rebegin && !p.eager) {
             return;
         }
         try {
-            Long rpA = PIPELINE_TO_RP.get(pipelineA);
-            Long rp = rpA;
+            long rpA = PIPELINE_TO_RP.get(pipelineA, 0L);
+            long rp = rpA;
             // 命中 withDepthPipeline 说明这条管线声明了深度附件；命中 withoutDepthPipeline
             // 说明它根本没建深度，此时给深度附件做 CLEAR 就是纯浪费带宽（Mali 上很明显）。
-            p.depthUnused = pipelineA != 0L && rpA == null;
-            if (rp == null) {
-                rp = PIPELINE_TO_RP.get(pipelineB);
+            p.depthUnused = pipelineA != 0L && rpA == 0L;
+            if (rp == 0L) {
+                rp = PIPELINE_TO_RP.get(pipelineB, 0L);
             }
-            if (rp == null && !RP_FORMATS.isEmpty()) {
-                rp = RP_FORMATS.keySet().iterator().next();
+            if (rp == 0L) {
+                rp = fallbackRp;
             }
-            if (rp == null) {
+            if (rp == 0L) {
                 CompatConfig.log("找不到可用 renderPass，跳过 begin");
                 return;
             }
             int[] formats = RP_FORMATS.get(rp);
             if (formats == null) {
-                formats = new int[] { 37, 126 };
+                formats = FALLBACK_FORMATS;
             }
             long variant;
             long framebuffer;
@@ -217,10 +311,212 @@ public final class BeginRenderingEmu {
                 CompatConfig.log("framebuffer 创建失败");
                 return;
             }
+            if (rebegin) {
+                if (p.variant == variant) {
+                    return;
+                }
+                if (++reopenCount % 500 == 0) {
+                    CompatConfig.log("render pass 重开累计: " + reopenCount);
+                }
+                endEager(p);
+            }
             emitBegin(p, variant, framebuffer);
+            p.variant = variant;
+            p.eager = false;
             p.begun = true;
         } catch (Throwable t) {
             CompatConfig.log("beginRenderPass 执行失敗: " + t);
+        }
+    }
+
+    private static void ensureHookChecked() {
+        if (hookState != 0) {
+            return;
+        }
+        boolean found = false;
+        String hit = null;
+        try {
+            Class<?> target = Class.forName("com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder");
+            for (java.lang.reflect.Method m : target.getDeclaredMethods()) {
+                // 必须用 contains：Mixin 会把处理器改名成
+                // handler$<id>$vk11compat$beforeClearClearAttachments，
+                // 1.0.7 用 startsWith 判定，把「注入成功」误判成「未注入」。
+                if (m.getName().contains("vk11compat$")) {
+                    found = true;
+                    hit = m.getName();
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            CompatConfig.log("清屏钩子校验异常，保持每层提前开: " + t);
+            hookState = 2;
+            return;
+        }
+        hookState = found ? 1 : 2;
+        CompatConfig.log(found
+                ? "清屏钩子已确认注入(反射校验) " + hit + "，启用懒开快模式"
+                : "清屏钩子未注入，保持每层提前开(保守模式)");
+    }
+
+    public static void markClearHook() {
+        if (!clearHook) {
+            clearHook = true;
+            CompatConfig.log("清屏钩子已生效：render pass 回到懒开模式");
+        }
+    }
+
+    /**
+     * 由 VulkanCommandEncoderClearMixin 在 clearColorAndDepthTextures 入口调用：
+     * 当前范围还没开 pass，但马上要发 vkCmdClearAttachments，必须先把 pass 开起来。
+     *
+     * 幂等：已经在 pass 内（或没有待处理的范围）就直接返回。
+     */
+    /**
+     * 清屏前的安全检查。
+     *
+     * 返回 true  = 现在确实有打开的 render pass，清屏合法；
+     * 返回 false = 无法保证，调用方（mixin）会取消这次清屏。
+     *
+     * 宁可少清一块 GUI，也不让 Mali 驱动 vkCmdClearAttachments 段错误。
+     */
+    public static boolean onClearNeeded() {
+        Pending p = PENDING.get();
+        if (p == null) {
+            // 没有任何待处理范围：说明这次清屏完全在我们的 begin 之外发生
+            if (clearDiag++ < 6) {
+                CompatConfig.log("清屏时没有待处理范围(Pending 为空)，跳过清屏以避免段错误");
+            }
+            return false;
+        }
+        if (p.begun) {
+            // 已经在 pass 内，直接放行
+            if (!fastMode) {
+                fastMode = true;
+            }
+            return true;
+        }
+        if (p.colorViews.length == 0) {
+            if (clearDiag++ < 6) {
+                CompatConfig.log("清屏时范围没有颜色附件，跳过清屏以避免段错误");
+            }
+            return false;
+        }
+        if (!tryEager(p)) {
+            if (clearDiag++ < 6) {
+                CompatConfig.log("清屏补开 pass 失败，跳过清屏以避免段错误");
+            }
+            return false;
+        }
+        if (!fastMode) {
+            fastMode = true;
+        }
+        return true;
+    }
+
+    /**
+     * 在 vkCmdBeginRendering 记录的同时就把 render pass 开起来。
+     *
+     * 原版动态渲染里，begin 立即生效，所以紧接着的 vkCmdClearAttachments 合法；
+     * 我们若把 begin 推迟到 setPipeline，开背包时“先清屏再画物品”的路径
+     * 就会在无 pass 状态下清附件，Mali 驱动直接 SIGSEGV。
+     * 这里用 ImageViewRegistry 里的真实格式提前建 pass，清屏落在 pass 内部；
+     * 之后管线来了再比对变体，一致就复用，不一致就收尾重开。
+     */
+    private static boolean tryEager(Pending p) {
+        if (p == null || p.begun || p.colorViews.length == 0) {
+            return false;
+        }
+        try {
+            int colorCount = p.colorViews.length;
+            // 格式优先取 ImageViewRegistry 的真实值；未登记的视图退回「最近登记的
+            // render pass」的格式，而不是硬编码 37/126。
+            // 1.0.5 的补开之所以一次都没成功：这里要求所有视图都必须已登记，
+            // 只要有一个 view 没登记就静默放弃，清屏又落回 pass 外。
+            int[] guess = RP_FORMATS.get(fallbackRp);
+            long rp = variantRenderPass(1L, guess, p);
+            if (rp == 0L) {
+                CompatConfig.log("补开 render pass 失败: vkCreateRenderPass 返回 0");
+                return false;
+            }
+            long fb = framebuffer(rp, p);
+            if (fb == 0L) {
+                CompatConfig.log("补开 render pass 失败: framebuffer 创建返回 0");
+                return false;
+            }
+            emitBegin(p, rp, fb);
+            p.variant = rp;
+            p.eager = true;
+            p.begun = true;
+            if (eagerCount++ < 8) {
+                CompatConfig.log("提前开 renderPass: " + p.width + "x" + p.height
+                        + " colors=" + colorCount + " depth=" + (p.depthView != 0L)
+                        + " 已知格式=" + knownCount(p) + "/" + colorCount);
+            }
+            return true;
+        } catch (Throwable t) {
+            CompatConfig.log("提前开 renderPass 异常: " + t);
+            return false;
+        }
+    }
+
+    private static int knownCount(Pending p) {
+        int n = 0;
+        for (long v : p.colorViews) {
+            if (ImageViewRegistry.known(v)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void endEager(Pending p) {
+        try {
+            if (p.cmd != null) {
+                VK10.vkCmdEndRenderPass(p.cmd);
+            }
+        } catch (Throwable t) {
+            CompatConfig.log("endEager 失败: " + t);
+        }
+        p.begun = false;
+        p.eager = false;
+    }
+
+    /**
+     * 在 vkCmdClearAttachments 之前调用：没有活动 render pass 时临时补开一个。
+     * 附件格式从 ImageViewRegistry 取真实值，因此不需要等管线就能建出正确的变体。
+     */
+    public static void onClearAttachments(VkCommandBuffer cmd) {
+        Pending p = PENDING.get();
+        if (p == null || p.begun) {
+            return;
+        }
+        try {
+            if (p.cmd == null) {
+                p.cmd = cmd;
+            }
+            int colorCount = p.colorViews.length;
+            int[] formats = new int[colorCount + 1];
+            for (int i = 0; i < colorCount; i++) {
+                formats[i] = ImageViewRegistry.format(p.colorViews[i], 37);
+            }
+            formats[colorCount] = ImageViewRegistry.format(p.depthView, 126);
+            long rp = variantRenderPass(1L, formats, p);
+            if (rp == 0L) {
+                return;
+            }
+            long fb = framebuffer(rp, p);
+            if (fb == 0L) {
+                return;
+            }
+            emitBegin(p, rp, fb);
+            p.begun = true;
+            p.eager = true;
+            if (eagerCount++ < 6) {
+                CompatConfig.log("清屏前补开 renderPass: " + p.width + "x" + p.height
+                        + " colors=" + colorCount + " depth=" + (p.depthView != 0L));
+            }
+        } catch (Throwable t) {
+            CompatConfig.log("清屏前补开 renderPass 失败: " + t);
         }
     }
 
@@ -273,6 +569,9 @@ public final class BeginRenderingEmu {
         if (lastVariant == 0L || lastFramebuffer == 0L) {
             return false;
         }
+        if (lastFbEntry == null || !lastFbEntry.alive()) {
+            return false;
+        }
         if (lastBaseRp != rp || lastDepthUnused != p.depthUnused || lastDepthView != p.depthView || lastWidth != p.width || lastHeight != p.height
                 || lastDepthStore != p.depthStore) {
             return false;
@@ -304,6 +603,7 @@ public final class BeginRenderingEmu {
         lastHeight = p.height;
         lastVariant = variant;
         lastFramebuffer = framebuffer;
+        lastFbEntry = lastResolvedFb;
         if (logCount++ < 6) {
             CompatConfig.log("beginRenderPass(变体): rp=0x" + Long.toHexString(variant)
                     + " fb=0x" + Long.toHexString(framebuffer)
@@ -312,44 +612,54 @@ public final class BeginRenderingEmu {
         }
     }
 
+    /** 64 位混淆：把签名的一步混合做成高雪崩的函数，减少碰撞风险 */
+    private static long mix(long h, long v) {
+        h = (h ^ v) * 0xFF51AFD7ED558CCDL;
+        h ^= h >>> 33;
+        return h;
+    }
+
     private static long variantRenderPass(long baseRp, int[] formats, Pending p) {
         int colorCount = p.colorViews.length;
-        int[] colors = new int[colorCount];
-        for (int i = 0; i < colorCount; i++) {
-            int fallback = i < formats.length ? formats[i] : formats[0];
-            colors[i] = ImageViewRegistry.format(p.colorViews[i], fallback);
-        }
+        int fallbackDefault = formats != null && formats.length > 0 ? formats[0] : 37;
+        int fallbackDepth = formats != null && formats.length > colorCount ? formats[colorCount] : 126;
         // 深度附件：只要这次 begin 带了深度视图就必须建，否则 framebuffer 的附件数会多于 render pass
         int depthFormat = 0;
         if (p.depthView != 0L) {
-            int fallbackDepth = formats.length > colorCount ? formats[colorCount] : 126;
             depthFormat = ImageViewRegistry.format(p.depthView, fallbackDepth);
         }
-        StringBuilder sb = new StringBuilder("v").append(baseRp);
+        // 零分配签名：以前这里每帧每层都造一个 StringBuilder + String + 两个 int[]，
+        // 238 次/帧的短命对象是帧率波动的主要来源。现在全部压成一个 long。
+        long sig = 0x9E3779B97F4A7C15L;
+        sig = mix(sig, baseRp);
+        for (int i = 0; i < colorCount; i++) {
+            int fallback = formats != null && i < formats.length ? formats[i] : fallbackDefault;
+            sig = mix(sig, ImageViewRegistry.format(p.colorViews[i], fallback));
+        }
+        sig = mix(sig, depthFormat);
         for (int l : p.colorLayouts) {
-            sb.append(',').append(l);
+            sig = mix(sig, l);
         }
-        for (boolean c : p.colorClear) {
-            sb.append(c ? 'C' : 'L');
+        sig = mix(sig, p.depthLayout);
+        for (int i = 0; i < colorCount; i++) {
+            sig = mix(sig, p.colorClear[i] ? 2 : 1);
+            sig = mix(sig, p.colorStore[i] == VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE ? 2 : 1);
         }
-        sb.append(p.depthView != 0L ? (p.depthUnused ? 'U' : (p.depthClear ? 'C' : 'L')) : '-');
-        for (int s : p.colorStore) {
-            sb.append(s == VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE ? 'D' : 'S');
-        }
-        sb.append(p.depthStore == VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE ? 'D' : 'S');
-        for (int c : colors) {
-            sb.append(':').append(c);
-        }
-        sb.append(":d").append(depthFormat);
-        String key = sb.toString();
-        Long cached = VARIANT_RPS.get(key);
-        if (cached != null) {
+        sig = mix(sig, p.depthView == 0L ? 0 : (p.depthUnused ? 3 : (p.depthClear ? 2 : 1)));
+        sig = mix(sig, p.depthStore == VK10.VK_ATTACHMENT_STORE_OP_DONT_CARE ? 2 : 1);
+        long cached = VARIANT_RPS.get(sig, 0L);
+        if (cached != 0L) {
             return cached;
+        }
+        int[] colors = new int[colorCount];
+        for (int i = 0; i < colorCount; i++) {
+            int fallback = formats != null && i < formats.length ? formats[i] : fallbackDefault;
+            colors[i] = ImageViewRegistry.format(p.colorViews[i], fallback);
         }
         long rp = buildRenderPass(colors, p.colorLayouts, p.colorClear, p.colorStore, p.depthUnused, depthFormat,
                 p.depthLayout, p.depthClear, p.depthStore);
         if (rp != 0L) {
-            VARIANT_RPS.put(key, rp);
+            VARIANT_RPS.put(sig, rp);
         }
         return rp;
     }
@@ -423,28 +733,46 @@ public final class BeginRenderingEmu {
         if (device == null) {
             return 0L;
         }
-        StringBuilder sb = new StringBuilder().append(renderPass);
+        long key = 0x9E3779B97F4A7C15L;
+        key = mix(key, renderPass);
         for (long v : p.colorViews) {
-            sb.append(',').append(v);
+            key = mix(key, v);
         }
-        sb.append('d').append(p.depthView).append('x').append(p.width).append('x').append(p.height)
-                .append('l').append(p.layers);
-        String key = sb.toString();
-        long[] cached = FRAMEBUFFERS.get(key);
+        key = mix(key, p.depthView);
+        key = mix(key, p.width);
+        key = mix(key, p.height);
+        key = mix(key, p.layers);
+        lastResolvedFb = null;
+        Fb cached = FRAMEBUFFERS.get(key);
         if (cached != null) {
-            return cached[0];
+            if (cached.alive()) {
+                lastResolvedFb = cached;
+                return cached.handle;
+            }
+            // 命中了一个引用了已销毁 view 的 framebuffer，销毁重建
+            FRAMEBUFFERS.remove(key);
+            if (fbRebuildCount++ < 8) {
+                CompatConfig.log("framebuffer 缓存失效重建（view 句柄已被回收复用）");
+            }
+        }
+        for (long v : p.colorViews) {
+            if (v == 0L) {
+                CompatConfig.log("颜色附件 view 为空，跳过 framebuffer 创建");
+                return 0L;
+            }
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            List<Long> views = new ArrayList<>();
-            for (long v : p.colorViews) {
-                views.add(v);
+            int count = p.colorViews.length + (p.depthView != 0L ? 1 : 0);
+            long[] viewArr = new long[count];
+            for (int i = 0; i < p.colorViews.length; i++) {
+                viewArr[i] = p.colorViews[i];
             }
             if (p.depthView != 0L) {
-                views.add(p.depthView);
+                viewArr[count - 1] = p.depthView;
             }
-            LongBuffer attachments = stack.callocLong(views.size());
-            for (int i = 0; i < views.size(); i++) {
-                attachments.put(i, views.get(i));
+            LongBuffer attachments = stack.callocLong(count);
+            for (int i = 0; i < count; i++) {
+                attachments.put(i, viewArr[i]);
             }
             var info = VkFramebufferCreateInfo.calloc(stack)
                     .sType(VK10.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO)
@@ -459,7 +787,13 @@ public final class BeginRenderingEmu {
                 CompatConfig.log("vkCreateFramebuffer 失败: " + result);
                 return 0L;
             }
-            FRAMEBUFFERS.put(key, new long[] { handle.get(0) });
+            long[] stampArr = new long[count];
+            for (int i = 0; i < count; i++) {
+                stampArr[i] = ImageViewRegistry.stamp(viewArr[i]);
+            }
+            Fb entry = new Fb(handle.get(0), viewArr, stampArr);
+            FRAMEBUFFERS.put(key, entry);
+            lastResolvedFb = entry;
             return handle.get(0);
         }
     }
